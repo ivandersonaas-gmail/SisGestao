@@ -39,8 +39,16 @@ export function Receive() {
       } else if(pMatch.current_status !== 'ENC_ANALISE') {
         setMsg({text:`O processo ${protocol} consta como '${pMatch.current_status}' e não 'Enviado ao Setor de Análise'.`, type:'warn'});
       } else {
-        await api.updateProcess(pMatch.id, { current_status: 'RECEBIDO_SETOR' });
-        await api.addMovement(pMatch.id, 'RECEBIDO_SETOR', obs || `Recebimento registrado no setor de análise.`, user);
+        const previousAnalystNote = pMatch.assigned_to
+          ? ` (Analista anterior: ${pMatch.analyst_name || pMatch.assigned_to} — liberado para o armário)`
+          : '';
+        await api.updateProcess(pMatch.id, { current_status: 'RECEBIDO_SETOR', assigned_to: null });
+        await api.addMovement(
+          pMatch.id,
+          'RECEBIDO_SETOR',
+          (obs || 'Recebimento registrado no setor de análise.') + previousAnalystNote,
+          user
+        );
         setMsg({text:`Processo ${protocol} (#${pMatch.id}) registrado! Disponível no armário.`, type:'ok'});
         loadPending(); // recarrega a lista
       }

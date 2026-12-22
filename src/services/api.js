@@ -1,5 +1,6 @@
 import { supabase, supabaseUrl, supabaseKey } from './supabaseClient';
 import { SM } from '../config/constants';
+import { DEFAULT_ARMARIOS } from '../utils/armarioClassifier';
 
 export const api = {
   async login(username, password){
@@ -207,15 +208,28 @@ export const api = {
     return data||[]
   },
   async saveProcessType(pt) {
-    if(pt.id){
-      const {data,error} = await supabase.from('process_types').update(pt).eq('id',pt.id).select().single()
-      if(error) throw error
-      return data
-    } else {
-      const { id, ...payload } = pt;
-      const {data,error} = await supabase.from('process_types').insert(payload).select().single()
-      if(error) throw error
-      return data
+    const runSave = async (payloadObj) => {
+      if (payloadObj.id) {
+        const { data, error } = await supabase.from('process_types').update(payloadObj).eq('id', payloadObj.id).select().single();
+        if (error) throw error;
+        return data;
+      } else {
+        const { id: _id, ...payload } = payloadObj;
+        const { data, error } = await supabase.from('process_types').insert(payload).select().single();
+        if (error) throw error;
+        return data;
+      }
+    };
+
+    try {
+      return await runSave(pt);
+    } catch (error) {
+      const msg = String(error?.message || '');
+      if ((error?.code === '42703' || error?.code === 'PGRST204' || msg.includes('default_armario_id')) && 'default_armario_id' in pt) {
+        const { default_armario_id: _ignored, ...fallbackPt } = pt;
+        return await runSave(fallbackPt);
+      }
+      throw error;
     }
   },
 
@@ -247,15 +261,156 @@ export const api = {
       .eq('current_status','RECEBIDO_SETOR').is('assigned_to',null);
     
     if (filters.startDate) {
-      q = q.gte('created_at', filters.startDate + 'T00:00:00');
+      q = q.gte('updated_at', filters.startDate + 'T00:00:00');
     }
     if (filters.endDate) {
-      q = q.lte('created_at', filters.endDate + 'T23:59:59');
+      q = q.lte('updated_at', filters.endDate + 'T23:59:59');
     }
 
-    const {data,error} = await q.order('updated_at',{ascending:false});
-    if(error) throw error;
-    return data||[];
+    q = q.order('updated_at',{ascending:false});
+
+    let allData = [];
+    let from = 0;
+    const limit = 1000;
+    while (true) {
+      const { data, error } = await q.range(from, from + limit - 1);
+      if (error) throw error;
+      if (!data || data.length === 0) break;
+      allData = allData.concat(data);
+      if (data.length < limit) break;
+      from += limit;
+    }
+
+    // Mescla armario_id da tabela processes de forma aditiva e segura (sem alterar processes_view)
+    if (allData.length > 0) {
+      try {
+        const armarioMap = new Map();
+        const chunkSize = 200;
+        for (let i = 0; i < allData.length; i += chunkSize) {
+          const ids = allData.slice(i, i + chunkSize).map(p => p.id);
+          const { data: rows, error: armErr } = await supabase
+            .from('processes')
+            .select('id, armario_id')
+            .in('id', ids);
+          if (armErr) throw armErr;
+          (rows || []).forEach(r => armarioMap.set(r.id, r.armario_id || null));
+        }
+        allData = allData.map(p => ({ ...p, armario_id: armarioMap.get(p.id) ?? null }));
+      } catch {
+        // Coluna armario_id ainda não criada no Supabase: degrada graciosamente
+        allData = allData.map(p => ({ ...p, armario_id: null }));
+      }
+    }
+
+    return allData;
+  },
+
+  async getArmarios() {
+    try {
+      const { data, error } = await supabase
+        .from('armarios')
+        .select('*')
+        .eq('active', true)
+        .order('sort_order', { ascending: true })
+        .order('name', { ascending: true });
+      if (error) throw error;
+      if (!data || data.length === 0) {
+        return { data: DEFAULT_ARMARIOS, persisted: false };
+      }
+      return { data, persisted: true };
+    } catch {
+      return { data: DEFAULT_ARMARIOS, persisted: false };
+    }
+  },
+
+  async saveArmario(armario, user) {
+    const cleanName = String(armario.name || '').trim();
+    if (!cleanName) throw new Error('Informe o nome do armário.');
+
+    const payload = {
+      name: cleanName,
+      description: String(armario.description || '').trim(),
+      color: armario.color || '#185FA5',
+      sort_order: Number(armario.sort_order) || 1,
+      active: armario.active !== false,
+      updated_at: new Date().toISOString()
+    };
+
+    let result;
+    if (armario.id) {
+      const { data, error } = await supabase
+        .from('armarios')
+        .update(payload)
+        .eq('id', armario.id)
+        .select()
+        .single();
+      if (error) throw error;
+      result = data;
+      if (user) {
+        await this.log('ARMARIO_CONFIG', 'Armário', `Renomeado/atualizado armário "${cleanName}" (${armario.id})`, user);
+      }
+    } else {
+      const slugBase = cleanName
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '_')
+        .replace(/^_+|_+$/g, '') || 'armario';
+      const newId = `${slugBase}_${Date.now().toString(36)}`;
+      const { data, error } = await supabase
+        .from('armarios')
+        .insert({ id: newId, ...payload })
+        .select()
+        .single();
+      if (error) throw error;
+      result = data;
+      if (user) {
+        await this.log('ARMARIO_CONFIG', 'Armário', `Criado novo armário "${cleanName}" (${newId})`, user);
+      }
+    }
+    return result;
+  },
+
+  async transferProcessArmario(processIds, targetArmarioId, targetArmarioName, user, reason = '') {
+    const ids = Array.isArray(processIds) ? processIds.filter(Boolean) : [processIds].filter(Boolean);
+    if (ids.length === 0) return [];
+
+    const { data, error } = await supabase
+      .from('processes')
+      .update({ armario_id: targetArmarioId })
+      .in('id', ids)
+      .select('id, protocol, armario_id');
+
+    if (error) throw error;
+
+    if (user) {
+      const protos = (data || []).map(d => d.protocol).slice(0, 5).join(', ');
+      const suffix = ids.length > 5 ? ` (+${ids.length - 5})` : '';
+      const obs = reason ? ` Motivo: ${reason}` : '';
+      await this.log(
+        'TRANSFERENCIA_ARMARIO',
+        'Armário',
+        `Transferido(s) ${ids.length} processo(s) [${protos}${suffix}] para "${targetArmarioName}".${obs}`,
+        user
+      );
+    }
+
+    return data || [];
+  },
+
+  async getArmarioDiscrepancies() {
+    try {
+      const { data, error } = await supabase
+        .from('processes_view')
+        .select('id, protocol, type, requester, analyst_name, updated_at')
+        .eq('current_status', 'RECEBIDO_SETOR')
+        .not('assigned_to', 'is', null)
+        .order('updated_at', { ascending: false });
+      if (error) throw error;
+      return data || [];
+    } catch {
+      return [];
+    }
   },
 
   async pending(role){
