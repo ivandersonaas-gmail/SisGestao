@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { api } from '../../services/api';
 import { useAuth } from '../../contexts/AuthContext';
 import { Badge } from '../../components/UI/Badge';
+import { toLocalDayBoundsISO, computeAnalystProductionTotal } from '../../utils/reportMetrics';
 
 const getParsedGeoData = (obs) => {
   if (!obs) return { text: '' };
@@ -261,13 +262,11 @@ export function AdvancedReports() {
         });
         movs = Object.values(latestMovsMap);
       } else {
-        const startIso = startDate + 'T00:00:00';
-        const endIso = endDate + 'T23:59:59';
+        const { startIso, endIso } = toLocalDayBoundsISO(startDate, endDate);
         movs = await api.getAdvancedReports(startIso, endIso, isAnalyst, user.id);
       }
       
       const analystsMap = {};
-      let totalAcoes = 0;
       
       const activeTypesSet = new Set();
       const finalizationStatuses = ['ANUENCIA_SOLO', 'ASSINADO'];
@@ -281,11 +280,14 @@ export function AdvancedReports() {
         return true;
       });
 
-      // Mapeamento unificado de ID de usuário para nome de usuário a partir de todos os movimentos buscados
+      // Mapeamento unificado de ID de usuário para nome a partir de movimentos e processes_view
       const userNamesMap = {};
       filteredMovs.forEach(m => {
         if (m.created_by_id && m.created_by_name) {
           userNamesMap[m.created_by_id] = m.created_by_name;
+        }
+        if (m.process?.assigned_to && m.process?.analyst_name) {
+          userNamesMap[m.process.assigned_to] = m.process.analyst_name;
         }
       });
 
@@ -293,84 +295,90 @@ export function AdvancedReports() {
       const uniqueFinalizedProcsMap = {};
       filteredMovs.forEach(m => {
         if (finalizationStatuses.includes(m.status)) {
-          if (!uniqueFinalizedProcsMap[m.process_id]) {
+          const existing = uniqueFinalizedProcsMap[m.process_id];
+          if (!existing || new Date(m.created_at) > new Date(existing.created_at)) {
             uniqueFinalizedProcsMap[m.process_id] = m;
           }
         }
       });
-      
-      // Processar todas as ações gerais do Roll de Ações do período
-      filteredMovs.forEach(m => {
-        totalAcoes++;
-        const uid = m.created_by_id;
-        if(!analystsMap[uid]) {
-          analystsMap[uid] = { 
-            name: m.created_by_name, 
-            pareceres: 0, 
-            anuencias: 0, 
-            assinaturas: 0,
-            atosLicencas: 0,
-            finalizados: 0, 
-            types: {},
-            total: 0 
-          };
-        }
-        
-        if(m.status === 'PARECER') analystsMap[uid].pareceres++;
-        if(m.status === 'ANUENCIA') {
-          analystsMap[uid].anuencias++; // Apenas ANUENCIA simples conta em Anuências
-        }
-        if(m.status === 'ENC_ASSINATURA') {
-          analystsMap[uid].assinaturas++;
-        }
-        if(['LIC_COND', 'ATO_APR', 'V2_ATO', 'V2_COND'].includes(m.status)) {
-          analystsMap[uid].atosLicencas++;
-        }
-      });
 
-      // Atribuir as entregas finais oficializadas de forma única no período
-      Object.values(uniqueFinalizedProcsMap).forEach(m => {
-        // O analista que recebe o crédito da finalização é o que estava atribuído (assigned_to)
-        // ou o próprio criador do movimento (em caso de anuencia de solo ou fallback)
-        const uid = m.status === 'ANUENCIA_SOLO' ? m.created_by_id : (m.process?.assigned_to || m.created_by_id);
-        
-        if(!analystsMap[uid]) {
+      const ensureAnalyst = (uid, fallbackName) => {
+        if (!analystsMap[uid]) {
           analystsMap[uid] = {
-            name: userNamesMap[uid] || m.created_by_name,
+            uid,
+            name: userNamesMap[uid] || fallbackName || 'Desconhecido',
             pareceres: 0,
             anuencias: 0,
+            anuenciasSolo: 0,
             assinaturas: 0,
             atosLicencas: 0,
-            finalizados: 0,
+            assinados: 0,
             types: {},
             total: 0
           };
         }
+        return analystsMap[uid];
+      };
+      
+      // Processar ações técnicas do analista (sem contar ASSINADO aqui)
+      filteredMovs.forEach(m => {
+        const uid = m.created_by_id;
+        if (!uid) return;
+        const entry = ensureAnalyst(uid, m.created_by_name);
+        
+        if (m.status === 'PARECER') entry.pareceres++;
+        if (m.status === 'ANUENCIA') entry.anuencias++;
+        if (m.status === 'ANUENCIA_SOLO') entry.anuenciasSolo++;
+        if (m.status === 'ENC_ASSINATURA') entry.assinaturas++;
+        if (['LIC_COND', 'ATO_APR', 'V2_ATO', 'V2_COND'].includes(m.status)) {
+          entry.atosLicencas++;
+        }
+      });
 
-        analystsMap[uid].finalizados++;
+      // Atribuir entregas finais (ASSINADO / ANUENCIA_SOLO) de forma única no período
+      // sem somar ao Total Produção para evitar dupla contagem com ENC_ASSINATURA
+      Object.values(uniqueFinalizedProcsMap).forEach(m => {
+        const uid = m.status === 'ANUENCIA_SOLO'
+          ? m.created_by_id
+          : (m.process?.assigned_to || m.created_by_id);
+        if (!uid) return;
+
+        const entry = ensureAnalyst(
+          uid,
+          m.status === 'ANUENCIA_SOLO'
+            ? m.created_by_name
+            : (m.process?.analyst_name || m.created_by_name)
+        );
+
+        entry.assinados++;
 
         const actionLabel = m.status === 'ANUENCIA_SOLO' ? 'Anuência de Solo' : 'Processo Finalizado';
         const pType = m.process?.type || 'Outro';
         const composedType = `${actionLabel} (${pType})`;
 
-        if(analystsMap[uid].types[composedType] !== undefined) {
-           analystsMap[uid].types[composedType]++;
+        if (entry.types[composedType] !== undefined) {
+          entry.types[composedType]++;
         } else {
-           analystsMap[uid].types[composedType] = 1;
-           activeTypesSet.add(composedType);
+          entry.types[composedType] = 1;
+          activeTypesSet.add(composedType);
         }
       });
 
-      // Recalcular o Total Prod de cada analista com base nas colunas oficiais
+      // Calcular Total Produção de cada analista (sem dupla contagem de ASSINADO)
       Object.keys(analystsMap).forEach(uid => {
-        analystsMap[uid].total = analystsMap[uid].pareceres + analystsMap[uid].anuencias + analystsMap[uid].assinaturas + analystsMap[uid].atosLicencas + analystsMap[uid].finalizados;
+        analystsMap[uid].total = computeAnalystProductionTotal(analystsMap[uid]);
       });
       
       const activeTypes = Array.from(activeTypesSet).sort();
-      const rankList = Object.values(analystsMap).sort((a,b) => b.total - a.total);
+      const rankList = Object.values(analystsMap)
+        .filter(a => a.total > 0 || a.assinados > 0)
+        .sort((a, b) => b.total - a.total || b.assinados - a.assinados);
+
+      const totalProducaoTecnica = rankList.reduce((acc, a) => acc + a.total, 0);
 
       setReportData({
-        totalAcoes,
+        totalAcoes: totalProducaoTecnica,
+        totalMovs: filteredMovs.length,
         licencas: Object.keys(uniqueFinalizedProcsMap).length,
         rankList,
         movs: filteredMovs,
@@ -434,21 +442,23 @@ export function AdvancedReports() {
           <div className="print-only" style={{textAlign: 'center', marginBottom: '20px', display: 'none'}}>
             <h2 style={{margin: 0}}>Relatório de Produtividade - V3 {isAnalyst ? '(Individual)' : '(Equipe)'}</h2>
             <p style={{color: '#555', margin: '4px 0'}}>
-              Período: {startDate.split('-').reverse().join('/')} a {endDate.split('-').reverse().join('/')}
+              {selectedProcIds.length > 0
+                ? `Seleção customizada: ${selectedProcIds.length} processo(s)`
+                : `Período: ${startDate.split('-').reverse().join('/')} a ${endDate.split('-').reverse().join('/')}`}
             </p>
             <hr style={{border: 0, borderBottom: '1px solid #ccc', margin: '15px 0'}} />
           </div>
 
           <div className="kpi-grid">
             <div className="kpi" style={{border: '1px solid var(--border)'}}>
-              <div className="kpi-label">Produtividade Total</div>
+              <div className="kpi-label">Produção Técnica Total</div>
               <div className="kpi-value" style={{color: 'var(--blue)'}}>{reportData.totalAcoes}</div>
-              <div className="kpi-sub">Ações computadas</div>
+              <div className="kpi-sub">Sem dupla contagem de assinatura</div>
             </div>
             <div className="kpi" style={{border: '1px solid var(--border)'}}>
-              <div className="kpi-label">Licenças / Finais</div>
+              <div className="kpi-label">Assinados / Finais no Período</div>
               <div className="kpi-value" style={{color: 'var(--green)'}}>{reportData.licencas}</div>
-              <div className="kpi-sub">Ciclos encerrados</div>
+              <div className="kpi-sub">Processos únicos encerrados</div>
             </div>
           </div>
           
@@ -463,36 +473,44 @@ export function AdvancedReports() {
                     <th style={{padding: '10px 4px', textAlign: 'center'}}>Anuências</th>
                     <th style={{padding: '10px 4px', textAlign: 'center'}}>Para Assinatura</th>
                     <th style={{padding: '10px 4px', textAlign: 'center'}}>Atos / Licenças</th>
-                    <th style={{padding: '10px 4px', textAlign: 'left'}}>Entregas Finais (Detalhadas)</th>
-                    <th style={{padding: '10px 4px', textAlign: 'center'}}>Total Prod.</th>
+                    <th style={{padding: '10px 4px', textAlign: 'center'}}>Total Produção</th>
+                    <th style={{padding: '10px 4px', textAlign: 'left'}}>Assinados no Período (não soma)</th>
                   </tr>
                 </thead>
                 <tbody>
                   {reportData.rankList.length ? reportData.rankList.map(a => (
-                    <tr key={a.name} style={{borderBottom: '1px solid #eee'}}>
+                    <tr key={a.uid || a.name} style={{borderBottom: '1px solid #eee'}}>
                       <td style={{padding: '10px 4px', verticalAlign: 'top'}}>{a.name}</td>
                       <td style={{padding: '10px 4px', textAlign: 'center', verticalAlign: 'top'}}>{a.pareceres}</td>
-                      <td style={{padding: '10px 4px', textAlign: 'center', verticalAlign: 'top'}}>{a.anuencias}</td>
+                      <td style={{padding: '10px 4px', textAlign: 'center', verticalAlign: 'top'}}>{a.anuencias + a.anuenciasSolo}</td>
                       <td style={{padding: '10px 4px', textAlign: 'center', verticalAlign: 'top'}}>{a.assinaturas}</td>
                       <td style={{padding: '10px 4px', textAlign: 'center', verticalAlign: 'top'}}>{a.atosLicencas}</td>
+                      <td style={{padding: '10px 4px', textAlign: 'center', fontWeight: 'bold', verticalAlign: 'top'}}>{a.total}</td>
                       <td style={{padding: '10px 4px', verticalAlign: 'top'}}>
+                        {a.assinados > 0 && (
+                          <div style={{fontSize: '12px', fontWeight: 700, color: 'var(--green)', marginBottom: '4px'}}>
+                            {a.assinados} finalizado(s)
+                          </div>
+                        )}
                         {reportData.activeTypes.filter(t => a.types[t] > 0).length ? (
                           reportData.activeTypes.filter(t => a.types[t] > 0).map(t => (
                             <div key={t} style={{fontSize: '12px', color: 'var(--green)', fontWeight: 500, marginBottom: '2px'}}>• {a.types[t]}x {t}</div>
                           ))
-                        ) : <span style={{fontSize: '12px', color: 'var(--text3)'}}>Nenhuma</span>}
+                        ) : <span style={{fontSize: '12px', color: 'var(--text3)'}}>Nenhum</span>}
                       </td>
-                      <td style={{padding: '10px 4px', textAlign: 'center', fontWeight: 'bold', verticalAlign: 'top'}}>{a.total}</td>
                     </tr>
                   )) : <tr><td colSpan="7"><div className="empty">Nenhuma ação oficial registrada no período.</div></td></tr>}
                 </tbody>
               </table>
+              <div style={{fontSize: '11px', color: 'var(--text3)', marginTop: '8px'}}>
+                * Total Produção = Pareceres + Anuências + Para Assinatura + Atos/Licenças (não soma Assinados no Período para evitar dupla contagem; processos assinados no período podem ter sido encaminhados em meses anteriores).
+              </div>
             </div>
           </div>
 
-          {reportData.totalAcoes > 0 && (
+          {reportData.movs.length > 0 && (
             <div className="card" style={{boxShadow: 'none', border: '1px solid var(--border)', marginTop: '16px'}}>
-              <div className="card-title" style={{marginBottom: '8px'}}><span>Roll de Ações Executadas no Período ({reportData.totalAcoes})</span></div>
+              <div className="card-title" style={{marginBottom: '8px'}}><span>Roll de Ações Executadas no Período ({reportData.totalMovs})</span></div>
               <p style={{fontSize: '12px', color: 'var(--text3)', marginBottom: '12px', marginTop: 0}}>Listagem protocolar cronológica das entregas efetuadas.</p>
               <table className="rt" style={{borderCollapse: 'collapse', width: '100%'}}>
                 <thead>
@@ -519,7 +537,7 @@ export function AdvancedReports() {
                           <Badge statusId={m.status} />
                           {m.notes && <div style={{fontSize: '11px', color: 'var(--text2)', marginTop: '2px', maxWidth: '300px'}}><i>↳ {m.notes}</i></div>}
                         </td>
-                        {!isAnalyst && <td style={{padding: '6px 4px', verticalAlign: 'top'}}><span style={{fontSize: '12px'}}>{m.created_by_name.split(' ')[0]}</span></td>}
+                        {!isAnalyst && <td style={{padding: '6px 4px', verticalAlign: 'top'}}><span style={{fontSize: '12px'}}>{(m.created_by_name || 'Sistema').split(' ')[0]}</span></td>}
                       </tr>
                       <tr style={{borderBottom: m.process?.latitude && m.process?.longitude ? 'none' : '1px solid #eee', pageBreakInside: 'avoid'}}>
                         <td colSpan={isAnalyst ? 3 : 4} style={{padding: '4px 4px 10px 4px', fontSize: '12px', verticalAlign: 'top'}}>
@@ -670,13 +688,13 @@ export function AdvancedReports() {
             }}>
               {allProcesses.filter(p => {
                 const q = searchTerm.toLowerCase();
-                return p.protocol.toLowerCase().includes(q) || p.requester.toLowerCase().includes(q);
+                return (p.protocol || '').toLowerCase().includes(q) || (p.requester || '').toLowerCase().includes(q);
               }).length === 0 ? (
                 <div className="empty" style={{padding: '24px'}}>Nenhum processo encontrado para a busca.</div>
               ) : (
                 allProcesses.filter(p => {
                   const q = searchTerm.toLowerCase();
-                  return p.protocol.toLowerCase().includes(q) || p.requester.toLowerCase().includes(q);
+                  return (p.protocol || '').toLowerCase().includes(q) || (p.requester || '').toLowerCase().includes(q);
                 }).map(p => (
                   <label 
                     key={p.id} 

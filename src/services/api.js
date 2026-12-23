@@ -1,6 +1,26 @@
 import { supabase, supabaseUrl, supabaseKey } from './supabaseClient';
 import { SM } from '../config/constants';
 import { DEFAULT_ARMARIOS } from '../utils/armarioClassifier';
+import { toLocalDayBoundsISO } from '../utils/reportMetrics';
+
+const ADVANCED_REPORT_STATUSES = [
+  'PARECER', 'ANUENCIA', 'ANUENCIA_SOLO', 'ENC_ASSINATURA',
+  'LIC_COND', 'ATO_APR', 'V2_ATO', 'V2_COND', 'ASSINADO'
+];
+
+async function fetchAllPaginated(queryFactory, limit = 1000) {
+  let allData = [];
+  let from = 0;
+  while (true) {
+    const { data, error } = await queryFactory().range(from, from + limit - 1);
+    if (error) throw error;
+    if (!data || data.length === 0) break;
+    allData = allData.concat(data);
+    if (data.length < limit) break;
+    from += limit;
+  }
+  return allData;
+}
 
 export const api = {
   async login(username, password){
@@ -260,11 +280,12 @@ export const api = {
     let q = supabase.from('processes_view').select('*')
       .eq('current_status','RECEBIDO_SETOR').is('assigned_to',null);
     
-    if (filters.startDate) {
-      q = q.gte('updated_at', filters.startDate + 'T00:00:00');
+    const { startIso, endIso } = toLocalDayBoundsISO(filters.startDate, filters.endDate);
+    if (startIso) {
+      q = q.gte('updated_at', startIso);
     }
-    if (filters.endDate) {
-      q = q.lte('updated_at', filters.endDate + 'T23:59:59');
+    if (endIso) {
+      q = q.lte('updated_at', endIso);
     }
 
     q = q.order('updated_at',{ascending:false});
@@ -414,14 +435,14 @@ export const api = {
   },
 
   async pending(role){
-    let statuses = []
-    if(role==='protocol'||role==='admin') statuses=['DEV_PROTOCOLO','RETORNO_REQ','ASSINADO','DISP_RETIRADA']
-    else if(role==='secretary') statuses=['ENC_ASSINATURA']
-    if(!statuses.length) return[]
-    const {data,error} = await supabase.from('processes_view').select('*')
-      .in('current_status', statuses).order('updated_at',{ascending:false})
-    if(error) throw error
-    return data||[]
+    let statuses = [];
+    if(role==='protocol'||role==='admin') statuses=['DEV_PROTOCOLO','RETORNO_REQ','ASSINADO','DISP_RETIRADA'];
+    else if(role==='secretary') statuses=['ENC_ASSINATURA'];
+    if(!statuses.length) return [];
+    return fetchAllPaginated(() =>
+      supabase.from('processes_view').select('*')
+        .in('current_status', statuses).order('updated_at',{ascending:false})
+    );
   },
 
   async productivity(){
@@ -460,43 +481,76 @@ export const api = {
   },
 
   async getMovementsForProcesses(processIds) {
-    if(!processIds || !processIds.length) return [];
-    const { data, error } = await supabase.from('movements').select('process_id, notes, status').in('process_id', processIds).order('created_at', { ascending: false });
-    if(error) throw error;
-    return data || [];
+    if (!processIds || !processIds.length) return [];
+    let all = [];
+    const chunkSize = 150;
+    for (let i = 0; i < processIds.length; i += chunkSize) {
+      const chunk = processIds.slice(i, i + chunkSize);
+      const rows = await fetchAllPaginated(() =>
+        supabase.from('movements')
+          .select('process_id, notes, status, created_at')
+          .in('process_id', chunk)
+          .order('created_at', { ascending: false })
+      );
+      all = all.concat(rows);
+    }
+    return all.sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
   },
 
   async getAdvancedReports(startIso, endIso, isAnalyst, analystId) {
-    let q = supabase.from('movements').select('*, process:processes_view(protocol, requester, type, current_status, assigned_to, latitude, longitude, report_observation)')
-      .in('status', ['PARECER', 'ANUENCIA', 'ANUENCIA_SOLO', 'ENC_ASSINATURA', 'LIC_COND', 'ATO_APR', 'V2_ATO', 'V2_COND', 'ASSINADO'])
-      .gte('created_at', startIso)
-      .lte('created_at', endIso);
-      
-    if(isAnalyst) {
-      q = q.eq('created_by_id', analystId);
+    const data = await fetchAllPaginated(() =>
+      supabase.from('movements')
+        .select('*, process:processes_view(protocol, requester, type, current_status, assigned_to, analyst_name, latitude, longitude, report_observation)')
+        .in('status', ADVANCED_REPORT_STATUSES)
+        .gte('created_at', startIso)
+        .lte('created_at', endIso)
+        .order('created_at', { ascending: false })
+    );
+
+    if (isAnalyst && analystId) {
+      return data.filter(m =>
+        m.created_by_id === analystId ||
+        (m.status === 'ASSINADO' && m.process?.assigned_to === analystId)
+      );
     }
-    
-    const { data, error } = await q.order('created_at', {ascending: false});
-    if(error) throw error;
-    return data || [];
+    return data;
   },
+
   async getAdvancedReportsForProcesses(processIds, isAnalyst, analystId) {
-    let q = supabase.from('movements').select('*, process:processes_view(protocol, requester, type, current_status, assigned_to, latitude, longitude, report_observation)')
-      .in('process_id', processIds);
-      
-    const { data, error } = await q.order('created_at', {ascending: false});
-    if(error) throw error;
-    return data || [];
+    if (!processIds || !processIds.length) return [];
+    let all = [];
+    const chunkSize = 150;
+    for (let i = 0; i < processIds.length; i += chunkSize) {
+      const chunk = processIds.slice(i, i + chunkSize);
+      const rows = await fetchAllPaginated(() =>
+        supabase.from('movements')
+          .select('*, process:processes_view(protocol, requester, type, current_status, assigned_to, analyst_name, latitude, longitude, report_observation)')
+          .in('process_id', chunk)
+          .in('status', ADVANCED_REPORT_STATUSES)
+          .order('created_at', { ascending: false })
+      );
+      all = all.concat(rows);
+    }
+    all.sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
+
+    if (isAnalyst && analystId) {
+      return all.filter(m =>
+        m.created_by_id === analystId ||
+        (m.status === 'ASSINADO' && m.process?.assigned_to === analystId)
+      );
+    }
+    return all;
   },
+
   async getProtocolReports(startIso, endIso) {
-    let q = supabase.from('movements').select('*, process:processes_view(protocol, requester, type, current_status, assigned_to, latitude, longitude, report_observation)')
-      .in('status', ['ENTRADA', 'ENC_ANALISE', 'DEV_REQUERENTE', 'RETORNO_REQ', 'DISP_RETIRADA', 'FINALIZADO'])
-      .gte('created_at', startIso)
-      .lte('created_at', endIso);
-      
-    const { data, error } = await q.order('created_at', {ascending: false});
-    if(error) throw error;
-    return data || [];
+    return fetchAllPaginated(() =>
+      supabase.from('movements')
+        .select('*, process:processes_view(protocol, requester, type, current_status, assigned_to, latitude, longitude, report_observation)')
+        .in('status', ['ENTRADA', 'ENC_ANALISE', 'DEV_REQUERENTE', 'RETORNO_REQ', 'DISP_RETIRADA', 'FINALIZADO'])
+        .gte('created_at', startIso)
+        .lte('created_at', endIso)
+        .order('created_at', { ascending: false })
+    );
   },
   async log(type, category, action, user) {
     const payload = {

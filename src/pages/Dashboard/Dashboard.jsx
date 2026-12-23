@@ -5,6 +5,7 @@ import { api } from '../../services/api';
 import { STATUSES, CHART_COLORS } from '../../config/constants';
 import { Badge } from '../../components/UI/Badge';
 import Chart from 'chart.js/auto';
+import { partitionProcessCounts } from '../../utils/reportMetrics';
 
 export function Dashboard() {
   const { user } = useAuth();
@@ -16,6 +17,7 @@ export function Dashboard() {
     total: 0,
     active: 0,
     fin: 0,
+    archived: 0,
     armLen: 0,
     recent: []
   });
@@ -33,9 +35,7 @@ export function Dashboard() {
         ]);
 
         const myProcs = isAnalyst ? procs.filter(p => p.assigned_to === user.id) : procs;
-        const total = myProcs.length;
-        const active = myProcs.filter(p => !['FINALIZADO','ARQUIVADO','ANUENCIA_SOLO','ASSINADO','DISP_RETIRADA'].includes(p.current_status)).length;
-        const fin = myProcs.filter(p => ['FINALIZADO','ANUENCIA_SOLO','ASSINADO','DISP_RETIRADA'].includes(p.current_status)).length;
+        const { total, active, finalized: fin, archived } = partitionProcessCounts(myProcs);
         
         const countsObj = {};
         STATUSES.forEach(s => countsObj[s.id] = 0);
@@ -44,7 +44,7 @@ export function Dashboard() {
         const recent = [...myProcs].sort((a,b) => new Date(b.updated_at) - new Date(a.updated_at)).slice(0, 6);
 
         setCounts(countsObj);
-        setStats({ total, active, fin, armLen, recent });
+        setStats({ total, active, fin, archived, armLen, recent });
       } catch (err) {
         console.error("Dashboard error:", err);
       } finally {
@@ -112,6 +112,7 @@ export function Dashboard() {
         <div className="kpi">
           <div className="kpi-label">Finalizados</div>
           <div className="kpi-value" style={{color: 'var(--green)'}}>{stats.fin}</div>
+          {stats.archived > 0 && <div className="kpi-sub">+{stats.archived} arquivado(s)</div>}
         </div>
         {!isAnalyst && (
           <div className="kpi clickable" onClick={() => navigate('/armario')}>

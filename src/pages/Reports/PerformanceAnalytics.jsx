@@ -5,46 +5,12 @@ import { Badge } from '../../components/UI/Badge';
 import Chart from 'chart.js/auto';
 import { Pin } from 'lucide-react';
 import { avcol } from '../../config/constants';
-
-// Função utilitária para calcular dias úteis descontando fins de semana e feriados cadastrados
-function calcularDiasUteis(inicioStr, fimStr, feriadosSet) {
-  if (!inicioStr || !fimStr) return 0;
-
-  try {
-    const sDate = new Date(inicioStr);
-    const eDate = new Date(fimStr);
-    if (isNaN(sDate.getTime()) || isNaN(eDate.getTime())) return 0;
-
-    // Normalizar para o início do dia
-    const s = new Date(sDate.getFullYear(), sDate.getMonth(), sDate.getDate());
-    const e = new Date(eDate.getFullYear(), eDate.getMonth(), eDate.getDate());
-
-    if (s > e) return 0;
-
-    let diasUteis = 0;
-    let atual = new Date(s);
-
-    while (atual <= e) {
-      const diaSemana = atual.getDay();
-      const fano = atual.getFullYear();
-      const fmes = String(atual.getMonth() + 1).padStart(2, '0');
-      const fdia = String(atual.getDate()).padStart(2, '0');
-      const chaveData = `${fano}-${fmes}-${fdia}`;
-
-      const ehFimDeSemana = (diaSemana === 0 || diaSemana === 6); // 0 = Domingo, 6 = Sábado
-      const ehFeriado = feriadosSet.has(chaveData);
-
-      if (!ehFimDeSemana && !ehFeriado) {
-        diasUteis++;
-      }
-      atual.setDate(atual.getDate() + 1);
-    }
-    
-    return diasUteis;
-  } catch (e) {
-    return 0;
-  }
-}
+import {
+  calcularDiasUteis,
+  calcularMediana,
+  FINAL_STATUSES,
+  ARCHIVED_STATUSES
+} from '../../utils/reportMetrics';
 
 export function PerformanceAnalytics() {
   const { user } = useAuth();
@@ -100,7 +66,7 @@ export function PerformanceAnalytics() {
         setFeriados(feriadosRes);
         setAllPinnedProcesses(allPinnedRes);
         
-        const myPins = allPinnedRes.filter(p => p.user_id === user.id).map(p => p.process_id);
+        const myPins = allPinnedRes.filter(p => p.user_id === user?.id).map(p => p.process_id);
         setPinnedProcesses(new Set(myPins));
       } catch (e) {
         console.error("Erro ao buscar dados de BI:", e);
@@ -127,7 +93,7 @@ export function PerformanceAnalytics() {
   // Reset de página ao alterar filtros
   useEffect(() => {
     setPaginaGargalo(1);
-  }, [filtroPeriodoInicio, filtroPeriodoFim, filtroTipoProc, filtroStatus, filtroAnalista, filtroAno, filtroMes, filtroTrimestre, baseTemporal, criterioAnalista]);
+  }, [filtroPeriodoInicio, filtroPeriodoFim, filtroTipoProc, filtroStatus, filtroAnalista, filtroAno, filtroMes, filtroTrimestre, baseTemporal, criterioAnalista, showOnlyPinned]);
 
   // Set de feriados formatado em YYYY-MM-DD para busca veloz
   const feriadosSet = new Set(feriados.map(f => f.data));
@@ -184,44 +150,35 @@ export function PerformanceAnalytics() {
     const movEmissao = procMovs.find(m => ['LIC_COND', 'ATO_APR', 'ANUENCIA', 'V2_ATO', 'V2_COND'].includes(m.status));
     const dataEmissao = movEmissao ? movEmissao.created_at : null;
 
-    // Achar data de conclusão: primeiro movimento de conclusão
-    const movConclusao = procMovs.find(m => ['ASSINADO', 'FINALIZADO', 'ANUENCIA_SOLO', 'DISP_RETIRADA'].includes(m.status));
-    const dataConclusao = movConclusao ? movConclusao.created_at : null;
+    // Achar data de conclusão: primeiro movimento em status final (ou fallback do status atual se já encerrado/arquivado)
+    const movConclusao = procMovs.find(m => FINAL_STATUSES.includes(m.status));
+    const isArchived = ARCHIVED_STATUSES.includes(proc.current_status);
+    const isCurrentFinal = FINAL_STATUSES.includes(proc.current_status);
+    const dataConclusao = movConclusao
+      ? movConclusao.created_at
+      : ((isCurrentFinal || isArchived) ? (proc.updated_at || proc.created_at) : null);
 
     // Determinar o prazo legal configurado para este tipo de processo (fallback padrão Plano Diretor)
     const pType = processTypes.find(t => t.name === proc.type);
     let prazoLegal = pType?.prazo_legal_dias;
     if (!prazoLegal) {
       // Fallback estrito do plano diretor
-      prazoLegal = (proc.type.toLowerCase().includes('condominio') || proc.type.toLowerCase().includes('loteamento')) ? 180 : 60;
+      const typeLower = (proc.type || '').toLowerCase();
+      prazoLegal = (typeLower.includes('condominio') || typeLower.includes('condomínio') || typeLower.includes('loteamento')) ? 180 : 60;
     }
 
     const estaConcluido = !!dataConclusao;
 
-    // Pegar todos os movimentos excluindo o de conclusão para achar a última ação do analista/usuário antes da finalização
-    const procMovsSemConclusao = procMovs.filter(m => !['ASSINADO', 'FINALIZADO', 'ANUENCIA_SOLO', 'DISP_RETIRADA'].includes(m.status));
-    
-    // Data de Cadastro
+    // Data de Cadastro e última movimentação
     const dataCadastro = proc.created_at;
-
-    // Data do último movimento de fato
     const dataUltimaMov = procMovs.length > 0 ? procMovs[procMovs.length - 1].created_at : proc.created_at;
 
-    // Data de referência do movimento anterior ao encerramento (para concluídos) ou último movimento (para andamento)
-    const dataRefUltimaAcao = estaConcluido
-      ? (procMovsSemConclusao.length > 0 ? procMovsSemConclusao[procMovsSemConclusao.length - 1].created_at : proc.created_at)
-      : dataUltimaMov;
-
-    // Calcular tempos de tramitação (dias úteis)
-    // O tempo total relevante para o prazo legal (60 ou 180 dias) é a partir do último movimento/ação relevante
-    const tempoTotal = estaConcluido 
-      ? calcularDiasUteis(dataRefUltimaAcao, dataConclusao, feriadosSet) 
-      : calcularDiasUteis(dataRefUltimaAcao, new Date().toISOString(), feriadosSet);
-
-    // Dias úteis totais desde o cadastro inicial (informativo)
-    const tempoDesdeCadastro = estaConcluido
+    // Calcular tempos de tramitação reais do protocolo até a conclusão (ou até hoje se em andamento)
+    const tempoTotal = estaConcluido
       ? calcularDiasUteis(proc.created_at, dataConclusao, feriadosSet)
       : calcularDiasUteis(proc.created_at, new Date().toISOString(), feriadosSet);
+
+    const tempoDesdeCadastro = tempoTotal;
 
     const tempoDistribuicao = calcularDiasUteis(proc.created_at, dataDistribuicao, feriadosSet);
     const tempoAnaliseTecnica = calcularDiasUteis(dataDistribuicao, dataInicioAnalise, feriadosSet);
@@ -295,7 +252,6 @@ export function PerformanceAnalytics() {
       dataProtocolo: proc.created_at,
       dataCadastro,
       dataUltimaMov,
-      dataRefUltimaAcao,
       dataDistribuicao,
       dataInicioAnalise,
       dataEmissao,
@@ -377,6 +333,7 @@ export function PerformanceAnalytics() {
 
   const totalDiasConcluidos = concluidos.reduce((acc, curr) => acc + curr.tempoTotal, 0);
   const prazoMedioGeral = qtdConcluidos > 0 ? parseFloat((totalDiasConcluidos / qtdConcluidos).toFixed(1)) : 0;
+  const medianaGeral = parseFloat(calcularMediana(concluidos.map(p => p.tempoTotal)).toFixed(1));
 
   const dentroDoPrazoCount = concluidos.filter(p => p.concluidoNoPrazo).length;
   const foraDoPrazoCount = qtdConcluidos - dentroDoPrazoCount;
@@ -479,10 +436,10 @@ export function PerformanceAnalytics() {
     const anoAtual = hoje.getFullYear();
     const mesAtual = hoje.getMonth() + 1;
 
-    // Filtros de processos por período
+    // Filtros de processos por período (mês atual do ano atual vs mês anterior)
     const procMesAtual = processedData.filter(p => {
       const d = new Date(p.dataProtocolo);
-      return d.getFullYear() === anoProt(p) && d.getMonth() + 1 === mesAtual;
+      return d.getFullYear() === anoAtual && d.getMonth() + 1 === mesAtual;
     });
     const procMesAnterior = processedData.filter(p => {
       const d = new Date(p.dataProtocolo);
@@ -496,10 +453,6 @@ export function PerformanceAnalytics() {
       const prazoMedio = conc.length > 0 ? parseFloat((conc.reduce((a, b) => a + b.tempoTotal, 0) / conc.length).toFixed(1)) : 0;
       return { total: lista.length, concluido: conc.length, prazoMedio };
     };
-
-    function anoProt(p) {
-      return new Date(p.dataProtocolo).getFullYear();
-    }
 
     return {
       mesAtual: getMétricasComp(procMesAtual),
@@ -521,7 +474,7 @@ export function PerformanceAnalytics() {
 
     return {
       concluidos, emAndamento, totalProcessos, qtdConcluidos, qtdEmAndamento,
-      totalDiasConcluidos, prazoMedioGeral, dentroDoPrazoCount, foraDoPrazoCount,
+      totalDiasConcluidos, prazoMedioGeral, medianaGeral, dentroDoPrazoCount, foraDoPrazoCount,
       pctNoPrazo, tiposEstatisticas, rankings, analistasDesempenho, rankingAnalistas,
       comparativo, alertas, analistasList
     };
@@ -529,20 +482,20 @@ export function PerformanceAnalytics() {
 
   const {
     concluidos, emAndamento, totalProcessos, qtdConcluidos, qtdEmAndamento,
-    totalDiasConcluidos, prazoMedioGeral, dentroDoPrazoCount, foraDoPrazoCount,
+    totalDiasConcluidos, prazoMedioGeral, medianaGeral, dentroDoPrazoCount, foraDoPrazoCount,
     pctNoPrazo, tiposEstatisticas, rankings, analistasDesempenho, rankingAnalistas,
     comparativo, alertas, analistasList
   } = stats;
 
   // Renderização de Gráficos
   useEffect(() => {
-    if (loading || filteredData.length === 0) return;
-
-    // Destruir gráficos anteriores se existirem
+    // Destruir gráficos anteriores sempre (inclusive quando filtro retornar 0 resultados)
     if (chartTendenciaRef.current) chartTendenciaRef.current.destroy();
     if (chartDistribuicaoRef.current) chartDistribuicaoRef.current.destroy();
     if (chartProdutividadeRef.current) chartProdutividadeRef.current.destroy();
     if (chartTiposRef.current) chartTiposRef.current.destroy();
+
+    if (loading || filteredData.length === 0) return;
 
     // 1. Gráfico de Tendência (Média de Prazos por Mês)
     const mesesAgrupados = {};
@@ -695,7 +648,7 @@ export function PerformanceAnalytics() {
       });
     }
 
-  }, [loading, filtroPeriodoInicio, filtroPeriodoFim, filtroTipoProc, filtroStatus, filtroAnalista, filtroAno, filtroMes, filtroTrimestre, baseTemporal, criterioAnalista]);
+  }, [loading, filtroPeriodoInicio, filtroPeriodoFim, filtroTipoProc, filtroStatus, filtroAnalista, filtroAno, filtroMes, filtroTrimestre, baseTemporal, criterioAnalista, showOnlyPinned, pinnedProcesses]);
 
   const formatarPercentual = (val) => isNaN(val) ? 0 : val;
 
@@ -852,7 +805,7 @@ export function PerformanceAnalytics() {
             <div className="kpi" style={{border: '1px solid var(--border)'}}>
               <div className="kpi-label">Prazo Médio Geral</div>
               <div className="kpi-value" style={{color: 'var(--blue)'}}>{prazoMedioGeral} dias</div>
-              <div className="kpi-sub">Úteis do protocolo à entrega</div>
+              <div className="kpi-sub">Mediana: {medianaGeral} dias úteis (protocolo à entrega)</div>
             </div>
             <div className="kpi" style={{border: '1px solid var(--border)'}}>
               <div className="kpi-label">Total de Processos</div>

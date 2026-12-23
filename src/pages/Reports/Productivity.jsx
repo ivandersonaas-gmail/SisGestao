@@ -5,6 +5,11 @@ import { Avatar } from '../../components/UI/Avatar';
 import { Badge } from '../../components/UI/Badge';
 import { Modal } from '../../components/UI/Modal';
 import { SM } from '../../config/constants';
+import {
+  FINAL_STATUSES,
+  ARCHIVED_STATUSES,
+  partitionProcessCounts
+} from '../../utils/reportMetrics';
 
 export function Productivity() {
   const { user } = useAuth();
@@ -61,7 +66,7 @@ export function Productivity() {
         if(!localNotesMap[m.process_id] && m.notes) localNotesMap[m.process_id] = m.notes;
       });
 
-      const finHoje = myProcs.filter(p => ['ASSINADO','DISP_RETIRADA','FINALIZADO','ARQUIVADO','ANUENCIA_SOLO'].includes(p.current_status));
+      const finHoje = myProcs.filter(p => FINAL_STATUSES.includes(p.current_status));
       const emAnalise = myProcs.filter(p => !['ASSINADO','DISP_RETIRADA','FINALIZADO','ARQUIVADO','ANUENCIA_SOLO','PARECER','DEV_PROTOCOLO','DEV_REQUERENTE','ENC_ASSINATURA','ANUENCIA','LIC_COND','ATO_APR','V2_ATO','V2_COND'].includes(p.current_status));
       const encAssin  = myProcs.filter(p => p.current_status === 'ENC_ASSINATURA');
       const parecer   = myProcs.filter(p => p.current_status === 'PARECER');
@@ -120,7 +125,7 @@ export function Productivity() {
       block('📌','2ª VIA ATO DE APROVAÇÃO',v2Ato);
       block('📌','2ª VIA LICENÇA DE IMPLANTAÇÃO',v2Cond);
 
-      lines.push(`📊 *Total na mesa: ${myProcs.filter(p=>!['FINALIZADO','ARQUIVADO','ANUENCIA_SOLO','ASSINADO','DISP_RETIRADA','LIC_COND','ATO_APR','V2_ATO','V2_COND'].includes(p.current_status)).length} processo(s) ativos*`);
+      lines.push(`📊 *Total na mesa: ${myProcs.filter(p => !FINAL_STATUSES.includes(p.current_status) && !ARCHIVED_STATUSES.includes(p.current_status)).length} processo(s) ativos*`);
       lines.push(`_Enviado pelo SisGestão_`);
 
       openWa(lines.join('\n'));
@@ -238,11 +243,11 @@ export function Productivity() {
         arm.forEach(p => lines.push(`  • ${p.protocol} — ${p.requester}`));
         lines.push('');
       }
-      const fin = allProcs.filter(p => ['ASSINADO','DISP_RETIRADA','FINALIZADO','ARQUIVADO','ANUENCIA_SOLO'].includes(p.current_status)).length;
-      const active = allProcs.filter(p => !['ASSINADO','DISP_RETIRADA','FINALIZADO','ARQUIVADO','ANUENCIA_SOLO'].includes(p.current_status)).length;
+      const countsSec = partitionProcessCounts(allProcs);
       lines.push(`📊 *RESUMO GERAL*`);
-      lines.push(`  • Em andamento: ${active} processo(s)`);
-      lines.push(`  • Finalizados / Anuências: ${fin} processo(s)`);
+      lines.push(`  • Em andamento: ${countsSec.active} processo(s)`);
+      lines.push(`  • Finalizados / Anuências: ${countsSec.finalized} processo(s)`);
+      lines.push(`  • Arquivados: ${countsSec.archived} processo(s)`);
       lines.push(`  • No armário: ${arm.length} processo(s)`);
       lines.push('');
       lines.push(`_Enviado pelo SisGestão_`);
@@ -264,13 +269,15 @@ export function Productivity() {
     </svg>
   );
 
+  const procCounts = partitionProcessCounts(myProcs);
   const kpis = isAnalyst ? [
-    { label: 'TOTAL ATRIBUÍDOS', value: myProcs.length, color: 'var(--blue)' },
-    { label: 'FINALIZADOS', value: myProcs.filter(p => ['ASSINADO','DISP_RETIRADA','FINALIZADO','ARQUIVADO','ANUENCIA_SOLO'].includes(p.current_status)).length, color: 'var(--green)' },
-    { label: 'EM ANDAMENTO', value: myProcs.filter(p => !['ASSINADO','DISP_RETIRADA','FINALIZADO','ARQUIVADO','ANUENCIA_SOLO'].includes(p.current_status)).length, color: 'var(--amber)' }
+    { label: 'TOTAL ATRIBUÍDOS', value: procCounts.total, color: 'var(--blue)' },
+    { label: 'FINALIZADOS', value: procCounts.finalized, color: 'var(--green)' },
+    { label: 'EM ANDAMENTO', value: procCounts.active, color: 'var(--amber)' }
   ] : [];
 
-  const pct = isAnalyst && myProcs.length ? Math.round((kpis[1].value / myProcs.length) * 100) : 0;
+  const nonArchivedTotal = procCounts.total - procCounts.archived;
+  const pct = isAnalyst && nonArchivedTotal > 0 ? Math.round((procCounts.finalized / nonArchivedTotal) * 100) : 0;
 
   return (
     <>

@@ -1,10 +1,9 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState } from 'react';
 import { api } from '../../services/api';
-import { useAuth } from '../../contexts/AuthContext';
 import { Badge } from '../../components/UI/Badge';
+import { toLocalDayBoundsISO, deduplicateDeliveries } from '../../utils/reportMetrics';
 
 export function ProtocolReports() {
-  const { user } = useAuth();
   const [loading, setLoading] = useState(false);
   const [reportData, setReportData] = useState(null);
   
@@ -38,8 +37,7 @@ export function ProtocolReports() {
     setLoading(true);
     setReportData(null);
     try {
-      const startIso = startDate + 'T00:00:00';
-      const endIso = endDate + 'T23:59:59';
+      const { startIso, endIso } = toLocalDayBoundsISO(startDate, endDate);
       
       const movs = await api.getProtocolReports(startIso, endIso);
       
@@ -47,14 +45,14 @@ export function ProtocolReports() {
       let totalEnviados = 0;
       let totalAutuados = 0;
       let totalDevolvidos = 0;
-      let totalEntregues = 0;
+      let totalRetornos = 0;
 
       movs.forEach(m => {
         // Métricas Globais
         if (m.status === 'ENC_ANALISE') totalEnviados++;
         else if (m.status === 'ENTRADA') totalAutuados++;
         else if (m.status === 'DEV_REQUERENTE') totalDevolvidos++;
-        else if (['FINALIZADO', 'DISP_RETIRADA'].includes(m.status)) totalEntregues++;
+        else if (m.status === 'RETORNO_REQ') totalRetornos++;
 
         // Produtividade por Usuário
         const uid = m.created_by_id || 'sistema';
@@ -62,10 +60,12 @@ export function ProtocolReports() {
 
         if (!userSummary[uid]) {
           userSummary[uid] = {
+            uid,
             name,
             entrada: 0,
             encAnalise: 0,
             devRequerente: 0,
+            retornoReq: 0,
             entregas: 0,
             total: 0
           };
@@ -75,10 +75,14 @@ export function ProtocolReports() {
         if (m.status === 'ENTRADA') sumObj.entrada++;
         else if (m.status === 'ENC_ANALISE') sumObj.encAnalise++;
         else if (m.status === 'DEV_REQUERENTE') sumObj.devRequerente++;
+        else if (m.status === 'RETORNO_REQ') sumObj.retornoReq++;
         else if (['FINALIZADO', 'DISP_RETIRADA'].includes(m.status)) sumObj.entregas++;
         
         sumObj.total++;
       });
+
+      const uniqueDeliveries = deduplicateDeliveries(movs);
+      const totalEntregues = uniqueDeliveries.length;
 
       const rankList = Object.values(userSummary).sort((a, b) => b.encAnalise - a.encAnalise || b.total - a.total);
 
@@ -87,6 +91,7 @@ export function ProtocolReports() {
         totalEnviados,
         totalAutuados,
         totalDevolvidos,
+        totalRetornos,
         totalEntregues,
         rankList,
         movs
@@ -168,9 +173,14 @@ export function ProtocolReports() {
               <div className="kpi-sub">Com pendências documentais</div>
             </div>
             <div className="kpi" style={{border: '1px solid var(--border)'}}>
-              <div className="kpi-label">Entregues / Finais</div>
+              <div className="kpi-label">Retorno do Requerente</div>
+              <div className="kpi-value" style={{color: 'var(--amber)'}}>{reportData.totalRetornos}</div>
+              <div className="kpi-sub">Cumprimento de pendências</div>
+            </div>
+            <div className="kpi" style={{border: '1px solid var(--border)'}}>
+              <div className="kpi-label">Entregues / Prontos (Únicos)</div>
               <div className="kpi-value" style={{color: 'var(--teal)'}}>{reportData.totalEntregues}</div>
-              <div className="kpi-sub">Retirados ou Prontos</div>
+              <div className="kpi-sub">Processos únicos (sem dupla contagem)</div>
             </div>
           </div>
           
@@ -182,24 +192,26 @@ export function ProtocolReports() {
                 <thead>
                   <tr style={{borderBottom: '1px solid #ccc', background: '#f9f9f9'}}>
                     <th style={{padding: '10px 8px', textAlign: 'left'}}>Servidor do Protocolo</th>
-                    <th style={{padding: '10px 8px', textAlign: 'center'}}>Processos Autuados</th>
+                    <th style={{padding: '10px 8px', textAlign: 'center'}}>Autuados</th>
                     <th style={{padding: '10px 8px', textAlign: 'center'}}>Enviados p/ Análise</th>
-                    <th style={{padding: '10px 8px', textAlign: 'center'}}>Devolvidos ao Req.</th>
+                    <th style={{padding: '10px 8px', textAlign: 'center'}}>Devolvidos Req.</th>
+                    <th style={{padding: '10px 8px', textAlign: 'center'}}>Retorno Req.</th>
                     <th style={{padding: '10px 8px', textAlign: 'center'}}>Entregas / Saídas</th>
                     <th style={{padding: '10px 8px', textAlign: 'center'}}>Total de Ações</th>
                   </tr>
                 </thead>
                 <tbody>
                   {reportData.rankList.length ? reportData.rankList.map(u => (
-                    <tr key={u.name} style={{borderBottom: '1px solid #eee'}}>
+                    <tr key={u.uid || u.name} style={{borderBottom: '1px solid #eee'}}>
                       <td style={{padding: '10px 8px', fontWeight: 500}}>{u.name}</td>
                       <td style={{padding: '10px 8px', textAlign: 'center'}}>{u.entrada}</td>
                       <td style={{padding: '10px 8px', textAlign: 'center', color: 'var(--blue)', fontWeight: 'bold'}}>{u.encAnalise}</td>
                       <td style={{padding: '10px 8px', textAlign: 'center'}}>{u.devRequerente}</td>
+                      <td style={{padding: '10px 8px', textAlign: 'center'}}>{u.retornoReq}</td>
                       <td style={{padding: '10px 8px', textAlign: 'center'}}>{u.entregas}</td>
                       <td style={{padding: '10px 8px', textAlign: 'center', fontWeight: 'bold'}}>{u.total}</td>
                     </tr>
-                  )) : <tr><td colSpan="6"><div className="empty">Nenhuma atividade registrada no protocolo neste período.</div></td></tr>}
+                  )) : <tr><td colSpan="7"><div className="empty">Nenhuma atividade registrada no protocolo neste período.</div></td></tr>}
                 </tbody>
               </table>
             </div>
