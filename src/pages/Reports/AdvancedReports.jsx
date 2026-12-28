@@ -2,7 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { api } from '../../services/api';
 import { useAuth } from '../../contexts/AuthContext';
 import { Badge } from '../../components/UI/Badge';
-import { toLocalDayBoundsISO, computeAnalystProductionTotal } from '../../utils/reportMetrics';
+import { toLocalDayBoundsISO, computeAnalystProductionTotal, selectCustomReportMovements } from '../../utils/reportMetrics';
 
 const getParsedGeoData = (obs) => {
   if (!obs) return { text: '' };
@@ -249,18 +249,11 @@ export function AdvancedReports() {
     setLoading(true);
     setReportData(null);
     try {
+      const isCustomMode = selectedProcIds.length > 0;
       let movs = [];
-      if (selectedProcIds.length > 0) {
-        const rawMovs = await api.getAdvancedReportsForProcesses(selectedProcIds, isAnalyst, user.id);
-        // Agrupar por process_id e manter apenas a movimentação mais recente de cada processo para evitar duplicação no relatório customizado
-        const latestMovsMap = {};
-        rawMovs.forEach(m => {
-          const pid = m.process_id;
-          if (!latestMovsMap[pid] || new Date(m.created_at) > new Date(latestMovsMap[pid].created_at)) {
-            latestMovsMap[pid] = m;
-          }
-        });
-        movs = Object.values(latestMovsMap);
+      if (isCustomMode) {
+        const rawMovs = await api.getAdvancedReportsForProcesses(selectedProcIds);
+        movs = selectCustomReportMovements(rawMovs);
       } else {
         const { startIso, endIso } = toLocalDayBoundsISO(startDate, endDate);
         movs = await api.getAdvancedReports(startIso, endIso, isAnalyst, user.id);
@@ -271,14 +264,17 @@ export function AdvancedReports() {
       const activeTypesSet = new Set();
       const finalizationStatuses = ['ANUENCIA_SOLO', 'ASSINADO'];
       
-      // Filtrar movimentos de finalização apenas se eles tiverem sido cancelados/reabertos para análise ativa
-      const filteredMovs = movs.filter(m => {
-        if (['ANUENCIA_SOLO', 'ASSINADO', 'ENC_ASSINATURA', 'LIC_COND', 'ATO_APR', 'V2_ATO', 'V2_COND'].includes(m.status)) {
-          const isReopened = ['EM_ANALISE', 'PARECER', 'RECEBIDO_SETOR', 'ENC_ANALISE', 'ENTRADA', 'RETORNO_REQ'].includes(m.process?.current_status);
-          return !isReopened;
-        }
-        return true;
-      });
+      // No modo por período, filtrar movimentos de finalização cancelados/reabertos.
+      // No modo customizado (M8), preservar 100% dos processos selecionados manualmente.
+      const filteredMovs = isCustomMode
+        ? movs
+        : movs.filter(m => {
+            if (['ANUENCIA_SOLO', 'ASSINADO', 'ENC_ASSINATURA', 'LIC_COND', 'ATO_APR', 'V2_ATO', 'V2_COND'].includes(m.status)) {
+              const isReopened = ['EM_ANALISE', 'PARECER', 'RECEBIDO_SETOR', 'ENC_ANALISE', 'ENTRADA', 'RETORNO_REQ'].includes(m.process?.current_status);
+              return !isReopened;
+            }
+            return true;
+          });
 
       // Mapeamento unificado de ID de usuário para nome a partir de movimentos e processes_view
       const userNamesMap = {};
@@ -377,6 +373,7 @@ export function AdvancedReports() {
       const totalProducaoTecnica = rankList.reduce((acc, a) => acc + a.total, 0);
 
       setReportData({
+        isCustomMode,
         totalAcoes: totalProducaoTecnica,
         totalMovs: filteredMovs.length,
         licencas: Object.keys(uniqueFinalizedProcsMap).length,
@@ -450,6 +447,13 @@ export function AdvancedReports() {
           </div>
 
           <div className="kpi-grid">
+            {reportData.isCustomMode && (
+              <div className="kpi" style={{border: '1px solid var(--border)'}}>
+                <div className="kpi-label">Processos Selecionados</div>
+                <div className="kpi-value" style={{color: 'var(--amber)'}}>{reportData.totalMovs}</div>
+                <div className="kpi-sub">Carregados no relatório customizado</div>
+              </div>
+            )}
             <div className="kpi" style={{border: '1px solid var(--border)'}}>
               <div className="kpi-label">Produção Técnica Total</div>
               <div className="kpi-value" style={{color: 'var(--blue)'}}>{reportData.totalAcoes}</div>

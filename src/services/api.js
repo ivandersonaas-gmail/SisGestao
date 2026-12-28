@@ -516,7 +516,7 @@ export const api = {
     return data;
   },
 
-  async getAdvancedReportsForProcesses(processIds, isAnalyst, analystId) {
+  async getAdvancedReportsForProcesses(processIds) {
     if (!processIds || !processIds.length) return [];
     let all = [];
     const chunkSize = 150;
@@ -526,20 +526,11 @@ export const api = {
         supabase.from('movements')
           .select('*, process:processes_view(protocol, requester, type, current_status, assigned_to, analyst_name, latitude, longitude, report_observation)')
           .in('process_id', chunk)
-          .in('status', ADVANCED_REPORT_STATUSES)
           .order('created_at', { ascending: false })
       );
       all = all.concat(rows);
     }
-    all.sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
-
-    if (isAnalyst && analystId) {
-      return all.filter(m =>
-        m.created_by_id === analystId ||
-        (m.status === 'ASSINADO' && m.process?.assigned_to === analystId)
-      );
-    }
-    return all;
+    return all.sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
   },
 
   async getProtocolReports(startIso, endIso) {

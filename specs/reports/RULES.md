@@ -22,3 +22,6 @@
 - **M7 (Integridade de Soma e Deduplicação em `ProtocolReports`):**
   - Incluir coluna `RETORNO_REQ` para que `entrada + encAnalise + devRequerente + retornoReq + entregas === total` de ações.
   - Deduplicar entregas (`DISP_RETIRADA`/`FINALIZADO`) por `process_id` via `deduplicateDeliveries`.
+- **M8 (Integridade do Relatório Customizado):**
+  - Quando o usuário seleciona processos manualmente (`selectedProcIds.length > 0`), **todos** os processos selecionados devem ser preservados (`1` movimento mais recente por `process_id` via `selectCustomReportMovements`), sem filtrar por `ADVANCED_REPORT_STATUSES`, sem filtrar por `created_by_id` e sem aplicar `isReopened`.
+

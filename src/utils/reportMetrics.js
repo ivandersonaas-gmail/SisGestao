@@ -137,3 +137,26 @@ export function deduplicateDeliveries(movs = []) {
 
   return result;
 }
+
+/**
+ * Seleciona exatamente 1 movimento (o mais recente por created_at) por process_id
+ * para o Relatório Customizado, preservando 100% dos processos selecionados.
+ */
+export function selectCustomReportMovements(rawMovs = []) {
+  const safe = Array.isArray(rawMovs) ? rawMovs : [];
+  const latestMap = new Map();
+
+  for (const m of safe) {
+    const pid = m?.process_id;
+    if (!pid) continue;
+    const existing = latestMap.get(pid);
+    if (!existing || new Date(m.created_at) > new Date(existing.created_at)) {
+      latestMap.set(pid, m);
+    }
+  }
+
+  return Array.from(latestMap.values()).sort(
+    (a, b) => new Date(b.created_at) - new Date(a.created_at)
+  );
+}
+

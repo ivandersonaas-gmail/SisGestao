@@ -8,3 +8,5 @@
 - **CT-M04 (M5):** `calcularDiasUteis` retorna `0` para o mesmo dia útil, `1` para o próximo dia útil, ignora fins de semana e ignora feriados no `feriadosSet`.
 - **CT-M05 (M5):** `calcularMediana` retorna mediana exata para arrays ímpares, pares e `0` para array vazio.
 - **CT-M06 (M7):** `deduplicateDeliveries` conta apenas `1` entrega por `process_id` quando um mesmo processo possui `DISP_RETIRADA` e `FINALIZADO` no mesmo período.
+- **CT-REG-001 (M8 — `tests/regression/customReport.test.mjs`):** `selectCustomReportMovements` preserva 100% dos 7 processos selecionados (incluindo `EM_ANALISE`, `RECEBIDO_SETOR`, `DEV_PROTOCOLO`, `PARECER` e outros autores), mantendo exatamente o movimento mais recente de cada `process_id` ordenado por `created_at` decrescente.
+
